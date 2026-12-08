@@ -1,0 +1,508 @@
+#!/usr/bin/python3 -I
+"""BasicClips auto-tagger: classifies clips with Claude.
+
+Commands
+  classify            Read one clip (text from the Shortcut) on stdin, print
+                      markers the Shortcut matches against:  #tag#tag#  @Folder@
+  test [N]            Classify N random clips from the BasicClips library and print results
+  prewarm             Classify every unsorted clip into the cache (fast, parallel)
+  plan                Print one <<LINK>>#tag#tag#@Folder@ line for every unsorted clip
+                      (takes no input; the Shortcut matches the lines itself)
+  status              Show which taxonomy tags/folders exist in BasicClips, cache size, proposals
+  set-key             Store your Anthropic API key in the macOS Keychain
+
+The BasicClips database is only ever opened READ-ONLY. All changes to clips are made by
+the Shortcut through BasicClips' own App Intents, so iCloud sync stays intact.
+"""
+import concurrent.futures
+import hashlib
+import json
+import os
+import random
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+TAXONOMY_PATH = os.path.join(HERE, "taxonomy.json")
+DB_PATH = os.path.expanduser(
+    "~/Library/Group Containers/group.BasicAppleGuy.BasicClips/BasicClips/BasicClips.sqlite")
+STATE_DIR = os.path.expanduser("~/Library/Application Support/basicclips-autotag")
+CACHE_PATH = os.path.join(STATE_DIR, "cache.json")
+PROPOSALS_PATH = os.path.join(STATE_DIR, "proposed-tags.json")
+LOG_PATH = os.path.expanduser("~/Library/Logs/basicclips-autotag.log")
+
+KEYCHAIN_SERVICE = "basicclips-autotag"
+KEYCHAIN_ACCOUNT = "anthropic"
+MODEL = os.environ.get("AUTOTAG_MODEL", "claude-haiku-5-5")
+API_URL = "https://api.anthropic.com/v1/messages"
+API_VERSION = "2026-10-21"
+MAX_TEXT = 2500  # chars of clip text sent to the model
+
+
+# ---------------------------------------------------------------- utilities
+
+def log(msg):
+    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+    with open(LOG_PATH, "a") as f:
+        f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def load_taxonomy():
+    t = load_json(TAXONOMY_PATH, None)
+    if not t:
+        sys.exit("cannot read %s" % TAXONOMY_PATH)
+    return t
+
+
+def api_key():
+    k = os.environ.get("ANTHROPIC_API_KEY")
+    if k:
+        return k.strip()
+    try:
+        out = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE,
+             "-a", KEYCHAIN_ACCOUNT, "-w"], capture_output=True, text=True, timeout=10)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def norm_url(u):
+    u = (u or "").strip()
+    if not u:
+        return ""
+    u = re.sub(r"^https?://(www\.|mobile\.)?", "", u, flags=re.I)
+    u = re.sub(r"^twitter\.com/", "x.com/", u, flags=re.I)
+    # X share links carry a per-share ?a= / ?s= param; drop query on x.com status links
+    if re.match(r"x\.com/[^/]+/status/\d+", u, flags=re.I):
+        u = re.match(r"(x\.com/[^/]+/status/\d+)", u, flags=re.I).group(1)
+    return u.rstrip("/").lower()
+
+
+def cache_key(clip):
+    u = norm_url(clip.get("link"))
+    if u:
+        return "url:" + u
+    h = hashlib.sha256((clip.get("title", "") + "\n" + clip.get("description", "")).encode()).hexdigest()
+    return "txt:" + h[:32]
+
+
+# ---------------------------------------------------------------- classifier
+
+def system_prompt(tax):
+    folders = "\n".join("- %s: %s" % (k, v) for k, v in tax["folders"].items())
+    tags = "\n".join("- %s: %s" % (k, v) for k, v in tax["tags"].items())
+    return (
+        "You file saved clips (links, social posts, notes) for a read-it-later library.\n"
+        "Pick exactly ONE folder and 1-4 tags from the fixed lists below.\n\n"
+        "FOLDERS:\n%s\n\nTAGS:\n%s\n\n"
+        "Rules:\n"
+        "- Clips are often X/Twitter posts and may be in Chinese, Japanese, Spanish etc.: "
+        "classify by meaning.\n"
+        "- Prefer specific tags (claude, gemini, swift, fonts) over generic ones; add `ai` "
+        "only alongside a more specific AI tag or when nothing more specific fits.\n"
+        "- If the text is nearly empty (just a link or author name), use the link, source and "
+        "title to make your best guess; use folder Misc if there is really nothing to go on.\n"
+        "- suggested_new_tags: at most 2 short lowercase kebab-case tags ONLY when an important "
+        "topic of this clip is missing from the list; usually leave it empty."
+    ) % (folders, tags)
+
+
+def output_schema(tax):
+    return {
+        "type": "object",
+        "properties": {
+            "folder": {"type": "string", "enum": list(tax["folders"].keys())},
+            "tags": {"type": "array", "items": {"type": "string", "enum": list(tax["tags"].keys())}},
+            "suggested_new_tags": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["folder", "tags", "suggested_new_tags"],
+        "additionalProperties": False,
+    }
+
+
+def clip_prompt(clip):
+    parts = []
+    for k in ("title", "type", "source", "link"):
+        if clip.get(k):
+            parts.append("%s: %s" % (k.upper(), clip[k]))
+    body = (clip.get("description") or "").strip()
+    if clip.get("notes"):
+        body += "\n\nNOTES: " + clip["notes"].strip()
+    if body:
+        parts.append("TEXT:\n" + body[:MAX_TEXT])
+    return "Classify this clip.\n\n" + "\n".join(parts)
+
+
+def call_claude(tax, clip, key, retries=3):
+    payload = {
+        "model": MODEL,
+        "max_tokens": 2000,
+        "system": [{"type": "text", "text": system_prompt(tax), "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": clip_prompt(clip)}],
+        "output_config": {"effort": "low", "format": {"type": "json_schema", "schema": output_schema(tax)}},
+    }
+    data = json.dumps(payload).encode()
+    last = None
+    for attempt in range(retries):
+        req = urllib.request.Request(API_URL, data=data, method="POST", headers={
+            "content-type": "application/json", "x-api-key": key, "anthropic-version": API_VERSION})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                resp = json.load(r)
+            text = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
+            out = json.loads(text)
+            folders = {k.lower(): k for k in tax["folders"]}
+            tags = {k.lower(): k for k in tax["tags"]}
+            res = {
+                "folder": folders.get(str(out.get("folder", "")).lower(), ""),
+                "tags": [tags[t.lower()] for t in out.get("tags", []) if t.lower() in tags][:4],
+                "suggested_new_tags": [s.strip().lower() for s in out.get("suggested_new_tags", []) if s.strip()][:2],
+                "model": MODEL,
+                "ts": int(time.time()),
+            }
+            return res
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")[:300]
+            last = "HTTP %s %s" % (e.code, body)
+            if e.code not in (429, 500, 502, 503, 529):
+                break
+        except Exception as e:  # network, JSON
+            last = repr(e)
+        time.sleep(2 * (attempt + 1))
+    raise RuntimeError(last)
+
+
+def record_proposals(results):
+    props = load_json(PROPOSALS_PATH, {})
+    for r in results:
+        for s in r.get("suggested_new_tags", []):
+            props[s] = props.get(s, 0) + 1
+    if results:
+        save_json(PROPOSALS_PATH, props)
+
+
+def markers(tax, res):
+    tags = list(res.get("tags", []))
+    if tax.get("marker_tag"):
+        tags.append(tax["marker_tag"])
+    return "#" + "#".join(tags) + "#\n@" + res.get("folder", "") + "@\n"
+
+
+# ---------------------------------------------------------------- Shortcut input
+
+def parse_shortcut_input(text):
+    """Header lines `KEY: value` until a line '---', then description, '---', notes."""
+    clip = {}
+    lines = text.replace("\r\n", "\n").split("\n")
+    i = 0
+    while i < len(lines) and lines[i].strip() != "---":
+        m = re.match(r"^\s*([A-Z]+):\s?(.*)$", lines[i])
+        if m:
+            clip[m.group(1).lower()] = m.group(2).strip()
+        i += 1
+    rest = "\n".join(lines[i + 1:]) if i < len(lines) else ""
+    desc, _, notes = rest.partition("\n---\n")
+    clip["description"] = desc.strip()
+    clip["notes"] = notes.strip()
+    return clip
+
+
+# ---------------------------------------------------------------- DB (read-only)
+
+def db_connect():
+    return sqlite3.connect("file:%s?mode=ro" % DB_PATH, uri=True, timeout=10)
+
+
+TYPE_NAMES = {"socialPost": "Social Post"}
+
+
+def db_clips(unsorted_only=True):
+    con = db_connect()
+    con.row_factory = sqlite3.Row
+    q = ("select ZTITLE, ZSHORTDESCRIPTION, ZNOTES, ZURLSTRING, ZSOURCE, ZCONTENTTYPERAW, "
+         "ZTAGIDSDATA, ZFOLDERID from ZCDCLIP where ZISTRASHED = 0")
+    if unsorted_only:
+        q += " and (ZTAGIDSDATA is null or length(ZTAGIDSDATA) <= 2) and ZFOLDERID is null"
+    rows = con.execute(q).fetchall()
+    con.close()
+    return [{
+        "title": r["ZTITLE"] or "", "description": r["ZSHORTDESCRIPTION"] or "",
+        "notes": r["ZNOTES"] or "", "link": r["ZURLSTRING"] or "", "source": r["ZSOURCE"] or "",
+        "type": TYPE_NAMES.get(r["ZCONTENTTYPERAW"], r["ZCONTENTTYPERAW"] or ""),
+    } for r in rows]
+
+
+LAST_DB_ERROR = None
+
+
+def db_names(table):
+    global LAST_DB_ERROR
+    try:
+        con = db_connect()
+        names = [r[0] for r in con.execute("select ZNAME from %s" % table) if r[0]]
+        con.close()
+        return names
+    except sqlite3.Error as e:
+        LAST_DB_ERROR = "%s: %s" % (type(e).__name__, e)
+        try:
+            os.stat(DB_PATH)
+        except OSError as oe:
+            LAST_DB_ERROR += " (stat: %s)" % oe
+        log("db error reading %s: %s" % (table, LAST_DB_ERROR))
+        return None
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_classify():
+    tax = load_taxonomy()
+    raw = sys.stdin.read()
+    clip = parse_shortcut_input(raw)
+    if not (clip.get("title") or clip.get("description") or clip.get("link")):
+        log("classify: empty input")
+        print("#\n@@")
+        return
+    key = cache_key(clip)
+    cache = load_json(CACHE_PATH, {})
+    res = cache.get(key)
+    if res is None:
+        k = api_key()
+        if not k:
+            log("classify: no API key (run ./autotag set-key)")
+            print("#\n@@")
+            return
+        try:
+            res = call_claude(tax, clip, k)
+        except Exception as e:
+            log("classify: API error for %s: %s" % (key, e))
+            print("#\n@@")  # nothing applied -> clip stays Unsorted -> retried next run
+            return
+        cache = load_json(CACHE_PATH, {})
+        cache[key] = res
+        save_json(CACHE_PATH, cache)
+        record_proposals([res])
+    log("classify: %s -> %s %s" % (key[:80], res.get("folder"), res.get("tags")))
+    sys.stdout.write(markers(tax, res))
+
+
+def run_many(clips, workers=6):
+    tax = load_taxonomy()
+    k = api_key()
+    if not k:
+        sys.exit("No API key. Run:  ./autotag set-key")
+    cache = load_json(CACHE_PATH, {})
+    todo = [c for c in clips if cache_key(c) not in cache]
+    print("%d clips, %d already cached, classifying %d with %s ..." % (
+        len(clips), len(clips) - len(todo), len(todo), MODEL), file=sys.stderr)
+    new, errors = [], 0
+    with concurrent.futures.ThreadPoolExecutor(workers) as ex:
+        futs = {ex.submit(call_claude, tax, c, k): c for c in todo}
+        for n, f in enumerate(concurrent.futures.as_completed(futs), 1):
+            c = futs[f]
+            try:
+                res = f.result()
+                cache[cache_key(c)] = res
+                new.append(res)
+            except Exception as e:
+                errors += 1
+                log("prewarm error %s: %s" % (cache_key(c), e))
+                print("  error: %s" % e, file=sys.stderr)
+            if n % 25 == 0:
+                save_json(CACHE_PATH, cache)
+                print("  %d/%d" % (n, len(todo)), file=sys.stderr)
+    save_json(CACHE_PATH, cache)
+    record_proposals(new)
+    print("done: %d classified, %d errors" % (len(new), errors), file=sys.stderr)
+    return cache
+
+
+def cmd_test(n):
+    clips = db_clips(unsorted_only=False)
+    random.seed()
+    sample = random.sample(clips, min(n, len(clips)))
+    cache = run_many(sample)
+    for c in sample:
+        r = cache.get(cache_key(c), {})
+        text = (c["description"] or c["title"]).replace("\n", " ")[:90]
+        print("\n%s\n  -> [%s] %s%s" % (text, r.get("folder"), ", ".join(r.get("tags", [])),
+              ("   (suggests: %s)" % ", ".join(r["suggested_new_tags"])) if r.get("suggested_new_tags") else ""))
+
+
+def cmd_prewarm():
+    run_many(db_clips(unsorted_only=True))
+
+
+PLAN_PATH = os.path.join(STATE_DIR, "plan.txt")
+
+
+def link_variants(u):
+    """The same link spelled the few ways BasicClips might hand it to Shortcuts."""
+    u = (u or "").strip()
+    if not u:
+        return []
+    out = [u]
+    for v in (u.rstrip("/"), u.rstrip("/") + "/"):
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
+def build_plan():
+    """One line per unsorted clip:   <<LINK>>#tag#tag#auto#@Folder@
+
+    The Shortcut picks out its clip's line itself (Match Text on <<LINK>>), so no
+    clip content is ever passed from Shortcuts into the shell.
+    """
+    tax = load_taxonomy()
+    clips = db_clips(unsorted_only=True)
+    cache = load_json(CACHE_PATH, {})
+    if any(cache_key(c) not in cache for c in clips) and api_key():
+        cache = run_many(clips)
+    lines, skipped = [], 0
+    for c in clips:
+        res = cache.get(cache_key(c))
+        keys = link_variants(c.get("link"))
+        if not res or not keys:
+            skipped += 1
+            continue
+        tags = list(res.get("tags", []))
+        if tax.get("marker_tag"):
+            tags.append(tax["marker_tag"])
+        marks = "#" + "#".join(tags) + "#@" + res.get("folder", "") + "@"
+        for k in keys:
+            lines.append("<<%s>>%s" % (k, marks))
+    log("plan: %d unsorted clips, %d without a link or a classification" % (len(clips), skipped))
+    return "\n".join(lines) + "\n"
+
+
+def cmd_plan():
+    try:
+        text = build_plan()
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = PLAN_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(text)
+        os.replace(tmp, PLAN_PATH)
+    except sqlite3.Error as e:
+        # Shortcuts' shell may not be allowed to read the BasicClips database.
+        # Fall back to the plan run-shortcut.sh wrote just before starting the Shortcut.
+        log("plan: database not readable here (%s); using saved plan" % e)
+        try:
+            with open(PLAN_PATH) as f:
+                text = f.read()
+        except OSError:
+            log("plan: no saved plan either")
+            text = "\n"
+    sys.stdout.write(text)
+
+
+SHORTCUT_NAME = "Auto-Tag Clips"
+LAST_RUN_PATH = os.path.join(STATE_DIR, "last-run.json")
+
+
+def gather_status():
+    tax = load_taxonomy()
+    st = {"db_ok": False, "unsorted": None, "app_tags": None, "app_folders": None,
+          "missing_tags": [], "missing_folders": []}
+    app_tags, app_folders = db_names("ZCDTAG"), db_names("ZCDFOLDER")
+    want_tags = list(tax["tags"]) + ([tax["marker_tag"]] if tax.get("marker_tag") else [])
+    if app_tags is not None and app_folders is not None:
+        lt, lf = {t.lower() for t in app_tags}, {f.lower() for f in app_folders}
+        st.update(db_ok=True, app_tags=len(app_tags), app_folders=len(app_folders),
+                  missing_tags=[t for t in want_tags if t.lower() not in lt],
+                  missing_folders=[f for f in tax["folders"] if f.lower() not in lf])
+        try:
+            st["unsorted"] = len(db_clips(True))
+        except sqlite3.Error:
+            pass
+    st["db_error"] = LAST_DB_ERROR
+    st["cached"] = len(load_json(CACHE_PATH, {}))
+    props = load_json(PROPOSALS_PATH, {})
+    st["proposals"] = [{"tag": k, "count": v} for k, v in sorted(props.items(), key=lambda kv: -kv[1])[:15]]
+    st["api_key"] = bool(api_key())
+    try:
+        out = subprocess.run(["/usr/bin/shortcuts", "list"], capture_output=True, text=True, timeout=20)
+        st["shortcut_exists"] = SHORTCUT_NAME in out.stdout.splitlines()
+    except Exception:
+        st["shortcut_exists"] = None
+    st["last_run"] = load_json(LAST_RUN_PATH, None)
+    return st
+
+
+def cmd_status(as_json=False):
+    st = gather_status()
+    if as_json:
+        print(json.dumps(st, ensure_ascii=False))
+        return
+    if not st["db_ok"]:
+        print("Could not read BasicClips database (%s)" % DB_PATH)
+    else:
+        print("Tags in BasicClips: %d   folders: %d" % (st["app_tags"], st["app_folders"]))
+        print("Missing tags (%d): %s" % (len(st["missing_tags"]), ", ".join(st["missing_tags"]) or "none"))
+        print("Missing folders (%d): %s" % (len(st["missing_folders"]), ", ".join(st["missing_folders"]) or "none"))
+        print("Unsorted clips waiting: %s" % st["unsorted"])
+    print("Cached classifications: %d" % st["cached"])
+    if st["proposals"]:
+        print("Tags the classifier wished it had: " + ", ".join("%(tag)s (%(count)d)" % p for p in st["proposals"]))
+    print("Shortcut \"%s\": %s" % (SHORTCUT_NAME, "found" if st["shortcut_exists"] else "NOT FOUND - see SHORTCUT.md"))
+    lr = st["last_run"]
+    if lr:
+        print("Last run: %s, %s" % (lr.get("finished") or lr.get("started"), lr.get("result")))
+    print("API key: %s" % ("found" if st["api_key"] else "MISSING - run ./autotag set-key"))
+
+
+def cmd_set_key():
+    print("Paste your Anthropic API key when prompted (input is hidden; you'll be asked twice).")
+    rc = subprocess.call(["/usr/bin/security", "add-generic-password", "-U", "-s", KEYCHAIN_SERVICE,
+                          "-a", KEYCHAIN_ACCOUNT, "-l", "BasicClips auto-tagger (Anthropic API key)", "-w"])
+    print("Saved." if rc == 0 else "security exited with %d" % rc)
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else ""
+    if cmd == "classify":
+        cmd_classify()
+    elif cmd == "test":
+        cmd_test(int(args[1]) if len(args) > 1 else 12)
+    elif cmd == "prewarm":
+        cmd_prewarm()
+    elif cmd == "plan":
+        cmd_plan()
+    elif cmd == "count":
+        print(len(db_clips(True)))
+    elif cmd == "status":
+        cmd_status(as_json="--json" in args)
+    elif cmd == "set-key":
+        cmd_set_key()
+    else:
+        print(__doc__)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
