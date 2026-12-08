@@ -120,3 +120,7 @@ BasicClips' Shortcuts actions cannot yet create tags or folders, remove tags, or
 ## Thanks
 
 To Basic Apple Guy for making BasicClips, for giving it away, and for including Shortcuts support. If you find the app as useful as I do, he accepts [donations on his site](https://basicappleguy.com).
+
+## License
+
+[MIT](LICENSE). BasicClips itself belongs to Basic Apple Guy and is not covered by this license.
